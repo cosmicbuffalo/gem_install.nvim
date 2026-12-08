@@ -39,8 +39,13 @@ require("gem_install").install("ruby-lsp")
 ```lua
 -- Optional, below are built in defaults
 require("gem_install").setup({
-    -- Timeout for bundle install in milliseconds
-    bundle_install_timeout = 60000,
+    -- Milliseconds before bundle install is stopped and counted as failed.
+    -- nil or 0 means no limit (the default); stopping it halfway leaves the bundle incomplete.
+    bundle_install_timeout = nil,
+    -- Show notifications when installation starts, fails, or is skipped after an earlier failure
+    notify = true,
+    -- Days before a failed project is retried automatically
+    cache_ttl_days = 7,
     -- Cache file for tracking failed installs
     cache_file = vim.fn.stdpath("cache") .. "/bundle_install_cache.json",
     -- Log file for debug output
@@ -61,5 +66,6 @@ require("gem_install").setup({
 ## Caveats
 
 - Requires a `Gemfile` in the current directory or a parent directory. The plugin will show a warning if no Gemfile is found.
-- Once a project fails `bundle install`, it won't retry automatically. Use `:GemInstallCacheClear` to reset and try again.
-- `bundle install` has a 60 second timeout by default (configurable via `bundle_install_timeout`).
+- Once a project fails `bundle install`, it won't retry automatically until the failure is `cache_ttl_days` old (7 by default). A notification says so the first time it's skipped in a session. Use `:GemInstallCacheClear` to reset and try again.
+- Gems that ask for the same project at once (e.g. `ruby-lsp` and `rubocop`) share a single `bundle install`.
+- If the bundle is installed but doesn't include the gem, it is installed with `gem install` instead.

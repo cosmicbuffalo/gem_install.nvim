@@ -1,7 +1,11 @@
 local M = {}
 
 M.config = {
-  bundle_install_timeout = 60000,
+  -- Milliseconds before bundle install is stopped and counted as failed. nil or 0 means no limit,
+  -- the default, since stopping it halfway leaves the bundle incomplete.
+  bundle_install_timeout = nil,
+  -- Show vim.notify messages when installation starts, fails, or is skipped after an earlier failure.
+  notify = true,
   cache_ttl_days = 7,
   cache_file = vim.fn.stdpath("cache") .. "/bundle_install_cache.json",
   log_file = vim.fn.stdpath("log") .. "/bundle_gem_debug.log",
@@ -33,6 +37,7 @@ end
 
 function M.clear_cache()
   cache.clear()
+  require("gem_install.installer").reset_notices()
 end
 
 local function setup_user_commands()
