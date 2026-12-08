@@ -225,6 +225,9 @@ describe("installer module", function()
               code, matched = result, prefix
             end
           end
+          if code == "spawn_fail" then
+            return -1
+          end
           if code == "hang" then
             hanging[id] = opts
             return id
@@ -486,6 +489,106 @@ describe("installer module", function()
         assert.is_true(result)
         assert.equals(1, count("bundle info --path fake-lsp"))
         assert.equals(1, count("gem install fake-lsp"))
+      end)
+
+      it("fails and clears the shared run when bundle check can't start", function()
+        mock({ ["bundle check"] = "spawn_fail" })
+        local first
+        installer.install("fake-lsp", function(ok)
+          first = ok
+        end)
+        assert.is_true(_G.test_helpers.wait_for(function()
+          return first ~= nil
+        end))
+        assert.is_false(first)
+
+        -- A later caller starts a fresh run instead of joining a dead one
+        local abs = vim.fn.getcwd():gsub("/$", "")
+        cache.save({})
+        mock({ ["bundle check"] = 0 }, { ["bundle check"] = { "fake-cop" } })
+        local second
+        installer.install("fake-cop", function(ok)
+          second = ok
+        end)
+        assert.is_true(_G.test_helpers.wait_for(function()
+          return second ~= nil
+        end))
+        assert.is_true(second)
+        assert.is_false(cache.load()[abs].failed)
+      end)
+
+      it("fails when bundle install can't start", function()
+        mock({ ["bundle check"] = 1, ["bundle install"] = "spawn_fail" })
+        local result
+        installer.install("fake-lsp", function(ok)
+          result = ok
+        end)
+        assert.is_true(_G.test_helpers.wait_for(function()
+          return result ~= nil
+        end))
+        assert.is_false(result)
+        assert.equals(1, notified(vim.log.levels.ERROR, "couldn't start bundler"))
+      end)
+
+      it("keeps one gem's gem install failure from blocking or erasing another gem", function()
+        local abs = vim.fn.getcwd():gsub("/$", "")
+        mock({
+          ["bundle check"] = 0,
+          ["bundle info --path fake-lsp"] = 0,
+          ["bundle info --path fake-cop"] = 1,
+          ["gem install"] = 1,
+        })
+        local results = {}
+        installer.install("fake-cop", function(ok)
+          results.cop = ok
+        end)
+        assert.is_true(_G.test_helpers.wait_for(function()
+          return results.cop ~= nil
+        end))
+        assert.is_false(results.cop)
+
+        -- The other gem still installs, and doing so leaves rubocop's failure recorded
+        installer.install("fake-lsp", function(ok)
+          results.lsp = ok
+        end)
+        assert.is_true(_G.test_helpers.wait_for(function()
+          return results.lsp ~= nil
+        end))
+        assert.is_true(results.lsp)
+        local data = cache.load()
+        assert.is_true(data[abs .. "::fake-cop"].failed)
+        assert.is_false(data[abs].failed)
+
+        -- Retrying the failed gem is skipped
+        local before = count("gem install")
+        installer.install("fake-cop", function() end)
+        assert.equals(before, count("gem install"))
+      end)
+
+      it("doesn't repeat a failure it just reported when a later gem hits the cache", function()
+        mock({ ["bundle check"] = 1, ["bundle install"] = 1 })
+        local done = false
+        installer.install("fake-lsp", function()
+          done = true
+        end)
+        assert.is_true(_G.test_helpers.wait_for(function()
+          return done
+        end))
+        installer.install("fake-cop", function() end)
+        assert.equals(1, notified(vim.log.levels.ERROR, "bundle install failed"))
+        assert.equals(0, notified(vim.log.levels.WARN, "Not installing"))
+      end)
+
+      it("reports a bundled gem outside PATH as coming from the bundle", function()
+        mock({ ["bundle check"] = 0, ["bundle info --path fake-lsp"] = 0 })
+        local source
+        installer.install("fake-lsp", function(_, _, _, src)
+          source = src
+        end)
+        assert.is_true(_G.test_helpers.wait_for(function()
+          return source ~= nil
+        end))
+        assert.equals("bundle", source)
       end)
     end)
 

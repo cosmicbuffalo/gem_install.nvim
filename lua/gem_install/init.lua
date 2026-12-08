@@ -37,6 +37,7 @@ end
 
 function M.clear_cache()
   cache.clear()
+  require("gem_install.installer").reset_notices()
 end
 
 local function setup_user_commands()
