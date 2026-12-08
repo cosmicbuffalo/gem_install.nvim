@@ -58,16 +58,9 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      # NTBBloodbath/selene-action no longer exists, so install selene from its own releases.
       - name: Install Selene
-        env:
-          SELENE_VERSION: "0.32.0"
-        run: |
-          curl -fsSL -o "$RUNNER_TEMP/selene.zip" \
-            "https://github.com/Kampfkarren/selene/releases/download/${SELENE_VERSION}/selene-${SELENE_VERSION}-linux.zip"
-          unzip -q "$RUNNER_TEMP/selene.zip" -d "$RUNNER_TEMP/selene"
-          chmod +x "$RUNNER_TEMP/selene/selene"
-          echo "$RUNNER_TEMP/selene" >> "$GITHUB_PATH"
-
-      - name: Lint with Selene
-        run: selene --display-style=quiet lua/ tests/
+        uses: cosmicbuffalo/selene-action@v1.0.0
+        with:
+          token: ${{ secrets.GITHUB_TOKEN }}
+          version: latest
+          args: --display-style=quiet lua/ tests/
