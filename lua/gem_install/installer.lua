@@ -28,6 +28,14 @@ local function notify(msg, level)
   end)
 end
 
+--- "a", "a and b", "a, b and c"
+local function join_names(names)
+  if #names <= 2 then
+    return table.concat(names, " and ")
+  end
+  return table.concat(vim.list_slice(names, 1, #names - 1), ", ") .. " and " .. names[#names]
+end
+
 --- Last `n` non-empty lines of `output`, for error notifications.
 local function tail(output, n)
   local first = math.max(1, #output - n + 1)
@@ -54,6 +62,9 @@ end
 --- `vim.fn.jobstart`, but `on_spawn_error` runs (and nil is returned) when the job can't start.
 --- A failed start never fires `on_exit`, so callers must not wait for it.
 local function start_job(cmd, opts, on_spawn_error)
+  -- Installs run unattended: fail on a password or credentials prompt instead of waiting forever.
+  opts.stdin = "null"
+  opts.env = vim.tbl_extend("keep", opts.env or {}, { GIT_TERMINAL_PROMPT = "0" })
   local ok, job_id = pcall(vim.fn.jobstart, cmd, opts)
   if ok and type(job_id) == "number" and job_id > 0 then
     return job_id
@@ -100,7 +111,7 @@ local function gem_install(gem_name, cwd, handle, done)
   handle.message = "gem install " .. gem_name .. "..."
   local output = {}
   local collect, flush = output_collector(output, handle)
-  start_job("gem install " .. gem_name, {
+  start_job({ "gem", "install", gem_name }, {
     cwd = cwd,
     on_stdout = collect,
     on_stderr = collect,
@@ -187,7 +198,8 @@ local function ensure_bundle(cwd, gem_name, handle, done)
         on_stderr = collect,
         on_exit = function(_, exit_code)
           flush()
-          if timed_out then
+          -- Exit 0 wins: the install can finish just as the timer fires
+          if exit_code ~= 0 and timed_out then
             finish(false, "timeout", output)
           elseif exit_code == 0 then
             debug_log("bundle install succeeded in " .. cwd .. ":\n" .. table.concat(output, "\n"))
@@ -241,6 +253,13 @@ function M.install(gem_name, callback)
   local cache_data = cache.load()
   local ttl_seconds = get_config().cache_ttl_days * 24 * 60 * 60
   local now = os.time()
+  local legacy = cache_data[cwd]
+  if legacy and legacy.reason == "gem_install_failed" and legacy.gem then
+    -- Older versions cached a gem's failure under the project key; it only belongs to that gem
+    cache_data[gem_key(cwd, legacy.gem)] = legacy
+    cache_data[cwd] = nil
+    cache.save(cache_data)
+  end
   for _, key in ipairs({ cwd, gem_key(cwd, gem_name) }) do
     local cached_entry = cache_data[key]
     if cached_entry and cached_entry.failed then
@@ -277,6 +296,7 @@ function M.install(gem_name, callback)
       else
         debug_log(string.format("Cache entry for %s expired, retrying installation", gem_name))
         cache_data[key] = nil
+        cache.save(cache_data)
       end
     end
   end
@@ -304,12 +324,16 @@ function M.install(gem_name, callback)
   local function fail(reason, output, run)
     handle.message = failure_text[reason]
     handle:cancel()
-    local data = cache.load()
     local key = reason == "gem_install_failed" and gem_key(cwd, gem_name) or cwd
-    data[key] = { failed = true, reason = reason, gem = gem_name, timestamp = os.time() }
-    cache.save(data)
-    -- This notification covers the failure, so a later cached-failure skip needn't repeat it
-    skip_notified[key] = true
+    -- A process that couldn't start is a local, usually passing problem, not a broken bundle,
+    -- so it isn't cached; the next file open retries.
+    if reason ~= "spawn_failed" then
+      local data = cache.load()
+      data[key] = { failed = true, reason = reason, gem = gem_name, timestamp = os.time() }
+      cache.save(data)
+      -- This notification covers the failure, so a later cached-failure skip needn't repeat it
+      skip_notified[key] = true
+    end
 
     local message = string.format("%s in %s, so %s won't start.", failure_text[reason], cwd, gem_name)
     debug_log(message .. (#output > 0 and ("\n" .. table.concat(output, "\n")) or ""))
@@ -320,8 +344,7 @@ function M.install(gem_name, callback)
     if run then
       -- One notification for a shared bundle failure, naming every gem that waited on it
       run.notified = true
-      message =
-        string.format("%s in %s, so %s won't start.", failure_text[reason], cwd, table.concat(run.gems, " and "))
+      message = string.format("%s in %s, so %s won't start.", failure_text[reason], cwd, join_names(run.gems))
     end
     local hint = reason == "gem_install_failed" and ("Try `gem install " .. gem_name .. "` in a terminal")
       or "Try `bundle install` in a terminal"
