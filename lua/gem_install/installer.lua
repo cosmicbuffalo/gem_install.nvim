@@ -46,15 +46,35 @@ function M._reset()
   bundle_runs = {}
 end
 
---- Collects job output line by line and shows the latest line as progress.
+--- Collects complete lines from both streams and returns a flush function for process exit.
 local function output_collector(output, handle)
-  return function(_, data)
-    for _, line in ipairs(data or {}) do
-      if line ~= "" then
-        table.insert(output, line)
-        handle.message = line
+  local pending = { stdout = {}, stderr = {} }
+  local function flush(stream)
+    local parts = pending[stream]
+    if #parts > 0 then
+      local line = table.concat(parts)
+      table.insert(output, line)
+      handle.message = line
+      pending[stream] = {}
+    end
+  end
+
+  local function collect(_, data, stream)
+    stream = stream or "stdout"
+    for i, part in ipairs(data or {}) do
+      if part ~= "" then
+        table.insert(pending[stream], part)
+        handle.message = part
+      end
+      if i < #data then
+        flush(stream)
       end
     end
+  end
+
+  return collect, function()
+    flush("stdout")
+    flush("stderr")
   end
 end
 
@@ -62,12 +82,13 @@ end
 local function gem_install(gem_name, cwd, handle, done)
   handle.message = "gem install " .. gem_name .. "..."
   local output = {}
-  local collect = output_collector(output, handle)
+  local collect, flush = output_collector(output, handle)
   vim.fn.jobstart("gem install " .. gem_name, {
     cwd = cwd,
     on_stdout = collect,
     on_stderr = collect,
     on_exit = function(_, exit_code)
+      flush()
       done(exit_code == 0, output)
     end,
   })
@@ -88,7 +109,14 @@ local function ensure_bundle(cwd, gem_name, handle, done)
     local run = bundle_runs[cwd]
     bundle_runs[cwd] = nil
     for _, cb in ipairs(run.callbacks) do
-      cb(ok, reason, output, run)
+      local called, err = xpcall(function()
+        cb(ok, reason, output, run)
+      end, debug.traceback)
+      if not called then
+        local message = "Install callback failed in " .. cwd .. ":\n" .. tostring(err)
+        debug_log(message)
+        notify(message, vim.log.levels.ERROR)
+      end
     end
   end
 
@@ -110,7 +138,7 @@ local function ensure_bundle(cwd, gem_name, handle, done)
       )
       handle.message = "bundle install..."
       local output = {}
-      local collect = output_collector(output, handle)
+      local collect, flush = output_collector(output, handle)
       local timeout_ms = get_config().bundle_install_timeout
       local timed_out = false
       local job_id
@@ -120,6 +148,7 @@ local function ensure_bundle(cwd, gem_name, handle, done)
         on_stdout = collect,
         on_stderr = collect,
         on_exit = function(_, exit_code)
+          flush()
           if timed_out then
             finish(false, "timeout", output)
           elseif exit_code == 0 then
@@ -274,9 +303,22 @@ function M.install(gem_name, callback)
       elseif vim.fn.executable(gem_name) == 1 then
         succeed()
       else
-        -- The bundle is complete but doesn't provide this gem (it isn't in the Gemfile).
-        debug_log(string.format("%s not provided by the bundle in %s, falling back to gem install", gem_name, cwd))
-        install_with_gem()
+        -- Bundler can install executables outside PATH (e.g. under vendor/bundle).
+        -- Check the project's bundle before attempting a separate global installation.
+        vim.fn.jobstart({ "bundle", "info", "--path", gem_name }, {
+          cwd = cwd,
+          on_exit = function(_, exit_code)
+            if exit_code == 0 then
+              debug_log(string.format("%s provided by the bundle in %s", gem_name, cwd))
+              succeed()
+            else
+              debug_log(
+                string.format("%s not provided by the bundle in %s, falling back to gem install", gem_name, cwd)
+              )
+              install_with_gem()
+            end
+          end,
+        })
       end
     end)
   else
