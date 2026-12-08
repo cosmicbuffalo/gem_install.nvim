@@ -17,9 +17,12 @@ describe("gem_install module", function()
   end)
 
   describe("config", function()
-    it("should have default bundle_install_timeout", function()
-      assert.is_number(gem_install.config.bundle_install_timeout)
-      assert.equals(60000, gem_install.config.bundle_install_timeout)
+    it("should not limit bundle install time by default", function()
+      assert.is_nil(gem_install.config.bundle_install_timeout)
+    end)
+
+    it("should notify by default", function()
+      assert.is_true(gem_install.config.notify)
     end)
 
     it("should have default cache_file path", function()

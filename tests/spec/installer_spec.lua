@@ -18,6 +18,8 @@ describe("installer module", function()
     gem_install.config.cache_file = test_dir .. "/test_cache.json"
     gem_install.config.log_file = test_dir .. "/test_log.txt"
     gem_install.config.bundle_install_timeout = 5000
+    -- Tests that check notifications turn them back on
+    gem_install.config.notify = false
 
     cache = require("gem_install.cache")
     installer = require("gem_install.installer")
@@ -187,6 +189,212 @@ describe("installer module", function()
 
         -- The key assertion: gem install path was taken since bundle wasn't available
         assert.is_true(gem_install_called, "Expected gem install to be called when bundle is unavailable")
+      end)
+    end)
+
+    describe("with a Gemfile and bundle available", function()
+      local original_executable
+      local original_jobstart
+      local original_jobstop
+      local project_dir
+      local jobs
+      local notifications
+
+      -- Mocks `bundle` and job results. `results` maps a command prefix to its exit code, or
+      -- "hang" for a job that only ends when stopped. `provides` maps a command prefix to the
+      -- executables that exist after that command succeeds.
+      local function mock(results, provides)
+        local available = {}
+        local hanging = {}
+        vim.fn.executable = function(name)
+          if name == "bundle" then
+            return 1
+          end
+          if name:match("^fake%-") then
+            return available[name] and 1 or 0
+          end
+          return original_executable(name)
+        end
+        vim.fn.jobstart = function(cmd, opts)
+          table.insert(jobs, cmd)
+          local id = #jobs
+          local code, matched = 0, ""
+          for prefix, result in pairs(results) do
+            if cmd:sub(1, #prefix) == prefix and #prefix > #matched then
+              code, matched = result, prefix
+            end
+          end
+          if code == "hang" then
+            hanging[id] = opts
+            return id
+          end
+          vim.schedule(function()
+            if code == 0 then
+              for prefix, names in pairs(provides or {}) do
+                if cmd:sub(1, #prefix) == prefix then
+                  for _, name in ipairs(names) do
+                    available[name] = true
+                  end
+                end
+              end
+            end
+            if opts.on_stdout then
+              opts.on_stdout(nil, { "output of " .. cmd })
+            end
+            opts.on_exit(nil, code)
+          end)
+          return id
+        end
+        vim.fn.jobstop = function(id)
+          local opts = hanging[id]
+          hanging[id] = nil
+          if opts then
+            vim.schedule(function()
+              opts.on_exit(nil, 143)
+            end)
+          end
+        end
+      end
+
+      local function count(prefix)
+        return #vim.tbl_filter(function(cmd)
+          return cmd:sub(1, #prefix) == prefix
+        end, jobs)
+      end
+
+      before_each(function()
+        original_executable = vim.fn.executable
+        original_jobstart = vim.fn.jobstart
+        original_jobstop = vim.fn.jobstop
+        project_dir = test_dir .. "/bundled"
+        vim.fn.mkdir(project_dir, "p")
+        _G.test_helpers.create_gemfile(project_dir)
+        vim.cmd("cd " .. vim.fn.fnameescape(project_dir))
+        jobs = {}
+        notifications = _G.test_helpers.capture_notifications()
+        require("gem_install").config.bundle_install_timeout = nil
+        require("gem_install").config.notify = true
+      end)
+
+      after_each(function()
+        vim.fn.executable = original_executable
+        vim.fn.jobstart = original_jobstart
+        vim.fn.jobstop = original_jobstop
+        notifications.restore()
+      end)
+
+      local function notified(level, pattern)
+        vim.wait(200, function()
+          return false
+        end)
+        return #vim.tbl_filter(function(n)
+          return n.level == level and n.msg:match(pattern) ~= nil
+        end, notifications.notifications)
+      end
+
+      it("shares one bundle install between gems asking at the same time", function()
+        mock({ ["bundle check"] = 1, ["bundle install"] = 0 }, { ["bundle install"] = { "fake-lsp", "fake-cop" } })
+        local results = {}
+        installer.install("fake-lsp", function(ok)
+          results.lsp = ok
+        end)
+        installer.install("fake-cop", function(ok)
+          results.cop = ok
+        end)
+
+        assert.is_true(_G.test_helpers.wait_for(function()
+          return results.lsp ~= nil and results.cop ~= nil
+        end))
+        assert.is_true(results.lsp)
+        assert.is_true(results.cop)
+        assert.equals(1, count("bundle check"))
+        assert.equals(1, count("bundle install"))
+        assert.equals(1, notified(vim.log.levels.INFO, "Running bundle install"))
+      end)
+
+      it("notifies with a fix when bundle install fails, and caches the failure", function()
+        mock({ ["bundle check"] = 1, ["bundle install"] = 1 })
+        local result
+        installer.install("fake-lsp", function(ok, _, err)
+          result = { ok = ok, err = err }
+        end)
+
+        assert.is_true(_G.test_helpers.wait_for(function()
+          return result ~= nil
+        end))
+        assert.is_false(result.ok)
+        assert.equals(1, notified(vim.log.levels.ERROR, "bundle install failed.*GemInstallCacheClear"))
+      end)
+
+      it("reports a shared bundle failure once, naming every gem", function()
+        mock({ ["bundle check"] = 1, ["bundle install"] = 1 })
+        local done = 0
+        installer.install("fake-lsp", function()
+          done = done + 1
+        end)
+        installer.install("fake-cop", function()
+          done = done + 1
+        end)
+
+        assert.is_true(_G.test_helpers.wait_for(function()
+          return done == 2
+        end))
+        assert.equals(1, notified(vim.log.levels.ERROR, "bundle install failed"))
+        assert.equals(1, notified(vim.log.levels.ERROR, "fake%-lsp and fake%-cop won't start"))
+        local abs = vim.fn.getcwd():gsub("/$", "")
+        assert.equals("bundle_install_failed", cache.load()[abs].reason)
+      end)
+
+      it("reports a skipped install only once per project per session", function()
+        local abs = vim.fn.getcwd():gsub("/$", "")
+        cache.save({ [abs] = { failed = true, reason = "timeout", timestamp = os.time() } })
+        mock({})
+        installer.install("fake-lsp", function() end)
+        installer.install("fake-cop", function() end)
+
+        assert.equals(1, notified(vim.log.levels.WARN, "bundle install timed out.*GemInstallCacheClear"))
+        assert.equals(0, #jobs)
+      end)
+
+      it("does not stop bundle install without a configured timeout", function()
+        mock({ ["bundle check"] = 1, ["bundle install"] = "hang" })
+        local called = false
+        installer.install("fake-lsp", function()
+          called = true
+        end)
+        assert.is_false(_G.test_helpers.wait_for(function()
+          return called
+        end, 300))
+      end)
+
+      it("fails with a timeout when bundle_install_timeout is set", function()
+        require("gem_install").config.bundle_install_timeout = 50
+        mock({ ["bundle check"] = 1, ["bundle install"] = "hang" })
+        local result
+        installer.install("fake-lsp", function(ok, _, err)
+          result = { ok = ok, err = err }
+        end)
+
+        assert.is_true(_G.test_helpers.wait_for(function()
+          return result ~= nil
+        end, 2000))
+        assert.is_false(result.ok)
+        assert.is_truthy(result.err:match("timed out"))
+        assert.equals(1, notified(vim.log.levels.ERROR, "bundle install timed out"))
+      end)
+
+      it("falls back to gem install when the bundle doesn't provide the gem", function()
+        mock({ ["bundle check"] = 0, ["gem install"] = 0 }, { ["gem install"] = { "fake-lsp" } })
+        local result
+        installer.install("fake-lsp", function(ok)
+          result = ok
+        end)
+
+        assert.is_true(_G.test_helpers.wait_for(function()
+          return result ~= nil
+        end))
+        assert.is_true(result)
+        assert.equals(1, count("gem install fake-lsp"))
       end)
     end)
 

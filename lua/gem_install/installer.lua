@@ -19,6 +19,137 @@ local function debug_log(msg)
   end)
 end
 
+local function notify(msg, level)
+  if get_config().notify == false then
+    return
+  end
+  vim.schedule(function()
+    vim.notify(msg, level, { title = "gem_install.nvim" })
+  end)
+end
+
+--- Last `n` non-empty lines of `output`, for error notifications.
+local function tail(output, n)
+  local first = math.max(1, #output - n + 1)
+  return table.concat(vim.list_slice(output, first, #output), "\n")
+end
+
+-- Projects whose cached-failure skip was already reported this session.
+local skip_notified = {}
+
+-- In-flight `bundle check`/`bundle install` runs by project directory. Several gems (e.g. ruby-lsp
+-- and rubocop) usually ask at once; they share one run instead of starting concurrent installs.
+local bundle_runs = {}
+
+function M._reset()
+  skip_notified = {}
+  bundle_runs = {}
+end
+
+--- Collects job output line by line and shows the latest line as progress.
+local function output_collector(output, handle)
+  return function(_, data)
+    for _, line in ipairs(data or {}) do
+      if line ~= "" then
+        table.insert(output, line)
+        handle.message = line
+      end
+    end
+  end
+end
+
+--- Runs `gem install gem_name` in `cwd` and calls `done(ok, output)`.
+local function gem_install(gem_name, cwd, handle, done)
+  handle.message = "gem install " .. gem_name .. "..."
+  local output = {}
+  local collect = output_collector(output, handle)
+  vim.fn.jobstart("gem install " .. gem_name, {
+    cwd = cwd,
+    on_stdout = collect,
+    on_stderr = collect,
+    on_exit = function(_, exit_code)
+      done(exit_code == 0, output)
+    end,
+  })
+end
+
+--- Runs `bundle check`, then `bundle install` if needed, once per project directory at a time.
+--- Calls `done(ok, reason, output, run)` for every caller once the shared run finishes. `run.gems`
+--- lists the gems that waited on it, and `run.notified` lets them report a failure only once.
+local function ensure_bundle(cwd, gem_name, handle, done)
+  if bundle_runs[cwd] then
+    table.insert(bundle_runs[cwd].callbacks, done)
+    table.insert(bundle_runs[cwd].gems, gem_name)
+    return
+  end
+  bundle_runs[cwd] = { callbacks = { done }, gems = { gem_name }, notified = false }
+
+  local function finish(ok, reason, output)
+    local run = bundle_runs[cwd]
+    bundle_runs[cwd] = nil
+    for _, cb in ipairs(run.callbacks) do
+      cb(ok, reason, output, run)
+    end
+  end
+
+  vim.fn.jobstart("bundle check", {
+    cwd = cwd,
+    on_exit = function(_, check_exit_code)
+      if check_exit_code == 0 then
+        debug_log("bundle check passed in " .. cwd)
+        finish(true, nil, {})
+        return
+      end
+
+      notify(
+        string.format(
+          "Running bundle install in %s so its Ruby language servers can start. On a new Ruby version this can take a few minutes.",
+          cwd
+        ),
+        vim.log.levels.INFO
+      )
+      handle.message = "bundle install..."
+      local output = {}
+      local collect = output_collector(output, handle)
+      local timeout_ms = get_config().bundle_install_timeout
+      local timed_out = false
+      local job_id
+
+      job_id = vim.fn.jobstart("bundle install", {
+        cwd = cwd,
+        on_stdout = collect,
+        on_stderr = collect,
+        on_exit = function(_, exit_code)
+          if timed_out then
+            finish(false, "timeout", output)
+          elseif exit_code == 0 then
+            debug_log("bundle install succeeded in " .. cwd .. ":\n" .. table.concat(output, "\n"))
+            finish(true, nil, output)
+          else
+            finish(false, "bundle_install_failed", output)
+          end
+        end,
+      })
+
+      -- No limit by default: stopping bundle install halfway leaves the bundle incomplete.
+      if timeout_ms and timeout_ms > 0 then
+        vim.defer_fn(function()
+          if bundle_runs[cwd] then
+            timed_out = true
+            vim.fn.jobstop(job_id)
+          end
+        end, timeout_ms)
+      end
+    end,
+  })
+end
+
+local failure_text = {
+  timeout = "bundle install timed out",
+  bundle_install_failed = "bundle install failed",
+  gem_install_failed = "gem install failed",
+}
+
 function M.install(gem_name, callback)
   local function invoke_callback(installed, err)
     if callback then
@@ -46,14 +177,27 @@ function M.install(gem_name, callback)
     local now = os.time()
     local cached_at = cached_entry.timestamp or 0
     if now - cached_at < ttl_seconds then
+      local days = math.floor((now - cached_at) / 86400)
       debug_log(
         string.format(
           "Skipping install for %s (previously failed %d days ago, TTL is %d days). Run :GemInstallCacheClear to retry now.",
           gem_name,
-          math.floor((now - cached_at) / 86400),
+          days,
           get_config().cache_ttl_days
         )
       )
+      if not skip_notified[cwd] then
+        skip_notified[cwd] = true
+        notify(
+          string.format(
+            "Not installing Ruby language server gems in %s: %s there %s, so they won't start. Fix it (try `bundle install` in a terminal), then run :GemInstallCacheClear and reopen the file. Details: :GemInstallLog",
+            cwd,
+            failure_text[cached_entry.reason] or "installation failed",
+            days == 0 and "earlier today" or string.format("%d day(s) ago", days)
+          ),
+          vim.log.levels.WARN
+        )
+      end
       invoke_callback(false, "Skipping install (previously failed)")
       return
     else
@@ -69,166 +213,76 @@ function M.install(gem_name, callback)
     lsp_client = { name = gem_name },
   })
 
-  local function run_gem_install()
-    handle.message = "gem install " .. gem_name .. "..."
-    local gem_output = {}
-    vim.fn.jobstart("gem install " .. gem_name, {
-      cwd = cwd,
-      stdout_buffered = true,
-      stderr_buffered = true,
-      on_stdout = function(_, data)
-        if data then
-          for _, line in ipairs(data) do
-            if line ~= "" then
-              table.insert(gem_output, line)
-              handle.message = line
-            end
-          end
-        end
-      end,
-      on_stderr = function(_, data)
-        if data then
-          for _, line in ipairs(data) do
-            if line ~= "" then
-              table.insert(gem_output, line)
-              handle.message = line
-            end
-          end
-        end
-      end,
-      on_exit = function(_, gem_exit_code)
-        if gem_exit_code == 0 then
-          handle:finish()
-          cache_data[cwd] = { failed = false, timestamp = os.time() }
-          cache.save(cache_data)
-          if #gem_output > 0 then
-            debug_log(string.format("gem install %s succeeded:\n%s", gem_name, table.concat(gem_output, "\n")))
-          end
-          invoke_callback(true, nil)
-        else
-          local message = string.format("gem install %s failed. Run manually if needed.", gem_name)
-          handle.message = message
-          handle:cancel()
-          if #gem_output > 0 then
-            message = message .. "\n" .. table.concat(gem_output, "\n")
-          end
-          cache_data[cwd] = { failed = true, reason = "gem_install_failed", gem = gem_name, timestamp = os.time() }
-          cache.save(cache_data)
-          debug_log(message)
-          invoke_callback(false, message)
-        end
-      end,
-    })
+  local function succeed()
+    handle:finish()
+    local data = cache.load()
+    data[cwd] = { failed = false, timestamp = os.time() }
+    cache.save(data)
+    invoke_callback(true, nil)
   end
 
-  local function run_bundle_install()
-    handle.message = "bundle install..."
-    local output = {}
-    local bundle_job_id
-    local timeout_ms = get_config().bundle_install_timeout
-    local timed_out = false
+  local function fail(reason, output, run)
+    handle.message = failure_text[reason]
+    handle:cancel()
+    local data = cache.load()
+    data[cwd] = { failed = true, reason = reason, gem = gem_name, timestamp = os.time() }
+    cache.save(data)
 
-    local timer = vim.defer_fn(function()
-      if bundle_job_id then
-        timed_out = true
-        vim.fn.jobstop(bundle_job_id)
+    local message = string.format("%s in %s, so %s won't start.", failure_text[reason], cwd, gem_name)
+    debug_log(message .. (#output > 0 and ("\n" .. table.concat(output, "\n")) or ""))
+    if run and run.notified then
+      invoke_callback(false, message)
+      return
+    end
+    if run then
+      -- One notification for a shared bundle failure, naming every gem that waited on it
+      run.notified = true
+      message =
+        string.format("%s in %s, so %s won't start.", failure_text[reason], cwd, table.concat(run.gems, " and "))
+    end
+    local hint = reason == "gem_install_failed" and ("Try `gem install " .. gem_name .. "` in a terminal")
+      or "Try `bundle install` in a terminal"
+    local last_lines = #output > 0 and ("\n\n" .. tail(output, 5)) or ""
+    notify(
+      string.format(
+        "%s %s to see why, then run :GemInstallCacheClear and reopen the file. Full output: :GemInstallLog%s",
+        message,
+        hint,
+        last_lines
+      ),
+      vim.log.levels.ERROR
+    )
+    invoke_callback(false, message .. last_lines)
+  end
+
+  local function install_with_gem()
+    gem_install(gem_name, cwd, handle, function(ok, output)
+      if ok then
+        debug_log(string.format("gem install %s succeeded:\n%s", gem_name, table.concat(output, "\n")))
+        succeed()
+      else
+        fail("gem_install_failed", output)
       end
-    end, timeout_ms)
-
-    bundle_job_id = vim.fn.jobstart("bundle install", {
-      cwd = cwd,
-      stdout_buffered = true,
-      stderr_buffered = true,
-      on_stdout = function(_, data)
-        if data then
-          for _, line in ipairs(data) do
-            if line ~= "" then
-              table.insert(output, line)
-              handle.message = line
-            end
-          end
-        end
-      end,
-      on_stderr = function(_, data)
-        if data then
-          for _, line in ipairs(data) do
-            if line ~= "" then
-              table.insert(output, line)
-              handle.message = line
-            end
-          end
-        end
-      end,
-      on_exit = function(_, exit_code)
-        if timer then
-          pcall(function()
-            timer:stop()
-          end)
-        end
-
-        if timed_out then
-          local message =
-            string.format("bundle install timed out after %ds. Skipping %s setup.", timeout_ms / 1000, gem_name)
-          handle.message = message
-          handle:cancel()
-          cache_data[cwd] = { failed = true, reason = "timeout", timestamp = os.time() }
-          cache.save(cache_data)
-          if #output > 0 then
-            message = message .. "\nOutput:\n" .. table.concat(output, "\n")
-          end
-          debug_log(message)
-          invoke_callback(false, message)
-          return
-        end
-
-        if exit_code == 0 then
-          if #output > 0 then
-            debug_log(string.format("bundle install succeeded:\n%s", table.concat(output, "\n")))
-          end
-          handle:finish()
-          cache_data[cwd] = { failed = false, timestamp = os.time() }
-          cache.save(cache_data)
-          invoke_callback(true, nil)
-        else
-          handle.message = "bundle install failed"
-          handle:cancel()
-          cache_data[cwd] = { failed = true, reason = "bundle_install_failed", timestamp = os.time() }
-          cache.save(cache_data)
-          local message = string.format(
-            "bundle install failed. Skipping %s setup. Run 'bundle install' manually if needed, it will not be attempted again automatically.",
-            gem_name
-          )
-          if #output > 0 then
-            message = message .. "\n" .. table.concat(output, "\n")
-          end
-          debug_log(message)
-          invoke_callback(false, message)
-        end
-      end,
-    })
+    end)
   end
 
-  -- Step 2: If bundle is available, try bundle check/install
+  -- Step 2: If bundle is available, make sure the project's bundle is installed
   if vim.fn.executable("bundle") == 1 and gemfile ~= "" then
-    vim.fn.jobstart("bundle check", {
-      cwd = cwd,
-      on_exit = function(_, check_exit_code)
-        if check_exit_code == 0 then
-          -- Bundle is satisfied, we're done
-          handle:finish()
-          cache_data[cwd] = { failed = false, timestamp = os.time() }
-          cache.save(cache_data)
-          debug_log(string.format("bundle check passed for %s", gem_name))
-          invoke_callback(true, nil)
-        else
-          run_bundle_install()
-        end
-      end,
-    })
+    ensure_bundle(cwd, gem_name, handle, function(ok, reason, output, run)
+      if not ok then
+        fail(reason, output, run)
+      elseif vim.fn.executable(gem_name) == 1 then
+        succeed()
+      else
+        -- The bundle is complete but doesn't provide this gem (it isn't in the Gemfile).
+        debug_log(string.format("%s not provided by the bundle in %s, falling back to gem install", gem_name, cwd))
+        install_with_gem()
+      end
+    end)
   else
     -- Step 3: No bundle available, fall back to gem install
     debug_log("bundle not available, falling back to gem install")
-    run_gem_install()
+    install_with_gem()
   end
 end
 
