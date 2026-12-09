@@ -34,6 +34,19 @@ Using [lazy.nvim](https://github.com/folke/lazy.nvim):
 require("gem_install").install("ruby-lsp")
 ```
 
+Pass a callback to act once the gem is ready, for example to start a language server:
+
+```lua
+require("gem_install").install("ruby-lsp", function(installed, gem_name, err, source)
+    if not installed then
+        return -- err says why; a notification has already been shown
+    end
+    -- source is "path", "bundle" or "gem". "bundle" means the gem is in the project's
+    -- bundle but its executable may not be on PATH, so run it with `bundle exec`.
+    vim.lsp.enable("ruby_lsp")
+end)
+```
+
 ## Configuration
 
 ```lua
@@ -65,7 +78,7 @@ require("gem_install").setup({
 
 ## Caveats
 
-- Requires a `Gemfile` in the current directory or a parent directory. The plugin will show a warning if no Gemfile is found.
+- The project's bundle is used when a `Gemfile` is found in the current directory or a parent directory and `bundle` is available. Otherwise the gem is installed with `gem install`.
 - Once a project fails `bundle install`, it won't retry automatically until the failure is `cache_ttl_days` old (7 by default). A notification says so the first time it's skipped in a session. Use `:GemInstallCacheClear` to reset and try again.
 - Gems that ask for the same project at once (e.g. `ruby-lsp` and `rubocop`) share a single `bundle install`.
 - If the bundle is installed but doesn't include the gem, it is installed with `gem install` instead.
