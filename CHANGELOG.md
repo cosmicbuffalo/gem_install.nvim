@@ -1,0 +1,30 @@
+# Changelog
+
+All notable changes to this project will be documented in this file.
+
+The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
+and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+
+## [Unreleased]
+
+## [1.0.0] - 2026-12-09
+
+First tagged release.
+
+### Added
+- **`install(gem_name, callback)`**: makes a gem's executable available, trying in order:
+  - the executable already on `PATH`
+  - the project's bundle: `bundle check`, then `bundle install` if needed (projects with a `Gemfile`)
+  - the bundle already providing the gem, even when its executable isn't on `PATH` (e.g. under `vendor/bundle`)
+  - `gem install` as a fallback
+- **Callback** `callback(installed, gem_name, err, source)`, where `source` is `"path"`, `"bundle"` or `"gem"`. Use `bundle exec` when it's `"bundle"`
+- **Progress** through fidget.nvim, with the latest line of install output
+- **Failure cache**: a failed project isn't retried for `cache_ttl_days` (default 7); `:GemInstallCacheClear` retries now
+- **Commands**: `:GemInstall`, `:GemInstallLog`, `:GemInstallLogClear`, `:GemInstallCache`, `:GemInstallCacheClear`
+- **Options**: `bundle_install_timeout`, `notify`, `cache_ttl_days`, `cache_file`, `log_file`
+
+### Behavior worth knowing
+- `bundle install` has **no time limit** by default (`bundle_install_timeout = nil`), because stopping it halfway leaves the bundle incomplete. Installs run without a terminal, so a credentials or password prompt fails the install instead of hanging it
+- Gems that ask for the same project at once (e.g. `ruby-lsp` and `rubocop`) **share one** `bundle check`/`bundle install`
+- A failure is reported **once**, naming every gem it affects, with a suggested fix and the last lines of output. The full output is in `:GemInstallLog`
+- A `bundle install` failure blocks every gem in that project; a `gem install` failure only blocks that gem. A process that couldn't start isn't cached
