@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.0.2] - 2026-12-16
+
+### Fixed
+- An executable found outside `PATH` is only used when its gem resolves in the current environment. With `GEM_HOME`/`GEM_PATH` set (e.g. by rvm), Ruby still reports the user install directory, and an executable left there by an earlier install couldn't load its gem, so the language server exited on start. Now the gem is installed for the current environment instead
+
 ## [1.0.1] - 2026-12-16
 
 ### Fixed

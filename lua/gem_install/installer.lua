@@ -140,13 +140,16 @@ end
 --- Asks Ruby in `cwd` (so a version manager picks the project's Ruby) where `gem install` puts
 --- executables: `Gem.bindir`, and the user directory RubyGems installs to when `Gem.bindir` isn't
 --- writable. A directory holding the executable is added to PATH, so it starts by name.
+--- Ruby only answers when the gem resolves on its `Gem.path`: an executable left by an install in
+--- another environment (e.g. before GEM_HOME/GEM_PATH were set) can't load its gem.
 local function find_executable(gem_name, cwd, done)
   if vim.fn.executable(gem_name) == 1 then
     done(true)
     return
   end
   local dirs = {}
-  start_job({ "ruby", "-e", "puts Gem.bindir, Gem.bindir(Gem.user_dir)" }, {
+  local script = "puts Gem.bindir, Gem.bindir(Gem.user_dir) if Gem::Specification.find_all_by_name(ARGV[0]).any?"
+  start_job({ "ruby", "-e", script, gem_name }, {
     cwd = cwd,
     stdout_buffered = true,
     on_stdout = function(_, data)

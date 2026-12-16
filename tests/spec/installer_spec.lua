@@ -685,7 +685,8 @@ describe("installer module", function()
       end)
 
       describe("with a gem installed outside PATH", function()
-        local ruby_cmd = "ruby -e puts Gem.bindir, Gem.bindir(Gem.user_dir)"
+        local ruby_cmd =
+          "ruby -e puts Gem.bindir, Gem.bindir(Gem.user_dir) if Gem::Specification.find_all_by_name(ARGV[0]).any? fake-lsp"
         local system_bin, user_bin
 
         -- Ruby reports `system_bin` (no gems) and `user_bin` as where gem install puts executables
