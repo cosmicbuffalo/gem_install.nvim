@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.0.1] - 2026-12-16
+
 ### Fixed
 - A gem that `gem install` put outside `PATH` is no longer reported as installed when its executable can't start. RubyGems installs to the user directory (e.g. `~/.gem/ruby/3.3.0/bin`) when the default one isn't writable, which is usual with a system Ruby
   - The executable is looked for where Ruby says `gem install` puts executables, and its directory is added to Neovim's `PATH` for the session, with a notification
