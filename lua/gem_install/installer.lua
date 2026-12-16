@@ -106,21 +106,86 @@ local function output_collector(output, handle)
   end
 end
 
---- Runs `gem install gem_name` in `cwd` and calls `done(ok, output)`.
-local function gem_install(gem_name, cwd, handle, done)
-  handle.message = "gem install " .. gem_name .. "..."
-  local output = {}
-  local collect, flush = output_collector(output, handle)
-  start_job({ "gem", "install", gem_name }, {
+--- The Ruby version the project asks for, and the file that says so: `.ruby-version` (rvm, rbenv,
+--- chruby, mise) or `.tool-versions` (asdf, mise) in `cwd` or a parent. A version like "3.4" or
+--- "3.4.13"; nil when there's no such file or it doesn't name a plain version (e.g. "jruby-9.4").
+local function project_ruby(cwd)
+  local file = vim.fn.findfile(".ruby-version", cwd .. ";")
+  if file ~= "" then
+    local line = vim.fn.readfile(file, "", 1)[1] or ""
+    return line:gsub("^%s*ruby%-", ""):match("^%s*(%d+%.%d+%.?%d*)"), vim.fn.fnamemodify(file, ":p")
+  end
+  file = vim.fn.findfile(".tool-versions", cwd .. ";")
+  if file ~= "" then
+    for _, line in ipairs(vim.fn.readfile(file)) do
+      local version = line:match("^%s*ruby%s+(%d+%.%d+%.?%d*)")
+      if version then
+        return version, vim.fn.fnamemodify(file, ":p")
+      end
+    end
+  end
+end
+
+--- Calls `done(problem)` with nil when `cmd` ("gem" or "bundle") runs the Ruby the project asks for,
+--- or when that can't be told, and otherwise with a line explaining the mismatch. Installing with
+--- another Ruby puts gems built for it into the project's gem directory: e.g. when a version manager
+--- points GEM_HOME and PATH at a Ruby that isn't installed yet, `gem` is the system one.
+local function check_ruby(cmd, cwd, done)
+  local wanted, file = project_ruby(cwd)
+  if not wanted then
+    done(nil)
+    return
+  end
+  local actual
+  start_job({ cmd, "env" }, {
     cwd = cwd,
-    on_stdout = collect,
-    on_stderr = collect,
-    on_exit = function(_, exit_code)
-      flush()
-      done(exit_code == 0, output)
+    stdout_buffered = true,
+    on_stdout = function(_, data)
+      for _, line in ipairs(data) do
+        -- `gem env`: "  - RUBY VERSION: 3.4.13 (...)"; `bundle env`: "Ruby   3.4.13p195 (...)"
+        actual = actual or line:match("RUBY VERSION: (%d+%.%d+%.?%d*)") or line:match("^Ruby%s+(%d+%.%d+%.?%d*)")
+      end
+    end,
+    on_exit = function()
+      local parts = vim.split(actual or "", ".", { plain = true })
+      for i, part in ipairs(vim.split(wanted, ".", { plain = true })) do
+        if actual and parts[i] ~= part then
+          done(
+            string.format("`%s` (%s) runs Ruby %s, but %s asks for %s", cmd, vim.fn.exepath(cmd), actual, file, wanted)
+          )
+          return
+        end
+      end
+      done(nil)
     end,
   }, function(err)
-    done(false, { err })
+    debug_log(err)
+    done(nil)
+  end)
+end
+
+--- Runs `gem install gem_name` in `cwd` and calls `done(ok, output, reason)`. `reason` is
+--- "wrong_ruby" when it didn't run because `gem` uses a Ruby other than the project's.
+local function gem_install(gem_name, cwd, handle, done)
+  check_ruby("gem", cwd, function(problem)
+    if problem then
+      done(false, { problem }, "wrong_ruby")
+      return
+    end
+    handle.message = "gem install " .. gem_name .. "..."
+    local output = {}
+    local collect, flush = output_collector(output, handle)
+    start_job({ "gem", "install", gem_name }, {
+      cwd = cwd,
+      on_stdout = collect,
+      on_stderr = collect,
+      on_exit = function(_, exit_code)
+        flush()
+        done(exit_code == 0, output)
+      end,
+    }, function(err)
+      done(false, { err })
+    end)
   end)
 end
 
@@ -204,6 +269,49 @@ local function ensure_bundle(cwd, gem_name, handle, done)
     finish(false, "spawn_failed", { err })
   end
 
+  local function install()
+    notify(
+      string.format(
+        "Running bundle install in %s so its Ruby language servers can start. On a new Ruby version this can take a few minutes.",
+        cwd
+      ),
+      vim.log.levels.INFO
+    )
+    handle.message = "bundle install..."
+    local output = {}
+    local collect, flush = output_collector(output, handle)
+    local timeout_ms = get_config().bundle_install_timeout
+    local timed_out = false
+
+    local job_id = start_job("bundle install", {
+      cwd = cwd,
+      on_stdout = collect,
+      on_stderr = collect,
+      on_exit = function(_, exit_code)
+        flush()
+        -- Exit 0 wins: the install can finish just as the timer fires
+        if exit_code ~= 0 and timed_out then
+          finish(false, "timeout", output)
+        elseif exit_code == 0 then
+          debug_log("bundle install succeeded in " .. cwd .. ":\n" .. table.concat(output, "\n"))
+          finish(true, nil, output)
+        else
+          finish(false, "bundle_install_failed", output)
+        end
+      end,
+    }, spawn_failed)
+
+    -- No limit by default: stopping bundle install halfway leaves the bundle incomplete.
+    if job_id and timeout_ms and timeout_ms > 0 then
+      vim.defer_fn(function()
+        if bundle_runs[cwd] == run then
+          timed_out = true
+          pcall(vim.fn.jobstop, job_id)
+        end
+      end, timeout_ms)
+    end
+  end
+
   local function check_and_install()
     start_job("bundle check", {
       cwd = cwd,
@@ -213,47 +321,13 @@ local function ensure_bundle(cwd, gem_name, handle, done)
           finish(true, nil, {})
           return
         end
-
-        notify(
-          string.format(
-            "Running bundle install in %s so its Ruby language servers can start. On a new Ruby version this can take a few minutes.",
-            cwd
-          ),
-          vim.log.levels.INFO
-        )
-        handle.message = "bundle install..."
-        local output = {}
-        local collect, flush = output_collector(output, handle)
-        local timeout_ms = get_config().bundle_install_timeout
-        local timed_out = false
-
-        local job_id = start_job("bundle install", {
-          cwd = cwd,
-          on_stdout = collect,
-          on_stderr = collect,
-          on_exit = function(_, exit_code)
-            flush()
-            -- Exit 0 wins: the install can finish just as the timer fires
-            if exit_code ~= 0 and timed_out then
-              finish(false, "timeout", output)
-            elseif exit_code == 0 then
-              debug_log("bundle install succeeded in " .. cwd .. ":\n" .. table.concat(output, "\n"))
-              finish(true, nil, output)
-            else
-              finish(false, "bundle_install_failed", output)
-            end
-          end,
-        }, spawn_failed)
-
-        -- No limit by default: stopping bundle install halfway leaves the bundle incomplete.
-        if job_id and timeout_ms and timeout_ms > 0 then
-          vim.defer_fn(function()
-            if bundle_runs[cwd] == run then
-              timed_out = true
-              pcall(vim.fn.jobstop, job_id)
-            end
-          end, timeout_ms)
-        end
+        check_ruby("bundle", cwd, function(problem)
+          if problem then
+            finish(false, "wrong_ruby", { problem })
+          else
+            install()
+          end
+        end)
       end,
     }, spawn_failed)
   end
@@ -263,8 +337,10 @@ local function ensure_bundle(cwd, gem_name, handle, done)
     return
   end
   -- A Gemfile but no bundler (e.g. a new Ruby or gemset): install it so the bundle can be installed
-  gem_install("bundler", cwd, handle, function(ok, output)
-    if ok and vim.fn.executable("bundle") == 1 then
+  gem_install("bundler", cwd, handle, function(ok, output, reason)
+    if reason == "wrong_ruby" then
+      finish(false, reason, output)
+    elseif ok and vim.fn.executable("bundle") == 1 then
       debug_log("Installed bundler in " .. cwd)
       check_and_install()
     else
@@ -278,6 +354,7 @@ local failure_text = {
   bundle_install_failed = "bundle install failed",
   gem_install_failed = "gem install failed",
   spawn_failed = "couldn't start bundler",
+  wrong_ruby = "installs would use the wrong Ruby",
 }
 
 function M.install(gem_name, callback)
@@ -403,9 +480,9 @@ function M.install(gem_name, callback)
     end
     handle:cancel(failure_text[reason])
     local key = reason == "gem_install_failed" and gem_key(cwd, gem_name) or cwd
-    -- A process that couldn't start is a local, usually passing problem, not a broken bundle,
+    -- A process that couldn't start, or the wrong Ruby, is a local problem, not a broken bundle,
     -- so it isn't cached; the next file open retries.
-    if reason ~= "spawn_failed" then
+    if reason ~= "spawn_failed" and reason ~= "wrong_ruby" then
       local data = cache.load()
       data[key] = { failed = true, reason = reason, gem = gem_name, timestamp = os.time() }
       cache.save(data)
@@ -434,18 +511,14 @@ function M.install(gem_name, callback)
       run.notified = true
       message = string.format("%s in %s, so %s %s.", failure_text[reason], cwd, join_names(run.gems), consequence)
     end
-    local hint = reason == "gem_install_failed" and ("Try `gem install " .. gem_name .. "` in a terminal")
-      or "Try `bundle install` in a terminal"
+    local hint = "Install the project's Ruby or switch to it, then restart Neovim from a shell that uses it."
+      .. " If it already does, the executable below was installed by another Ruby: reinstall its gems."
+    if reason ~= "wrong_ruby" then
+      hint = (reason == "gem_install_failed" and ("Try `gem install " .. gem_name .. "`") or "Try `bundle install`")
+        .. " in a terminal to see why, then run :GemInstallCacheClear and reopen the file."
+    end
     local last_lines = #output > 0 and ("\n\n" .. tail(output, 5)) or ""
-    notify(
-      string.format(
-        "%s %s to see why, then run :GemInstallCacheClear and reopen the file. Full output: :GemInstallLog%s",
-        message,
-        hint,
-        last_lines
-      ),
-      vim.log.levels.ERROR
-    )
+    notify(string.format("%s %s Full output: :GemInstallLog%s", message, hint, last_lines), vim.log.levels.ERROR)
     give_up(message .. last_lines)
   end
 
@@ -456,9 +529,9 @@ function M.install(gem_name, callback)
         succeed("path", with_bundle)
         return
       end
-      gem_install(gem_name, cwd, handle, function(ok, output)
+      gem_install(gem_name, cwd, handle, function(ok, output, reason)
         if not ok then
-          fail("gem_install_failed", output)
+          fail(reason or "gem_install_failed", output)
           return
         end
         debug_log(string.format("gem install %s succeeded:\n%s", gem_name, table.concat(output, "\n")))

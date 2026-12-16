@@ -829,6 +829,57 @@ describe("installer module", function()
         assert.equals(1, count("gem install fake-lsp"))
       end)
 
+      describe("when the project names its Ruby version", function()
+        local function env_output(gem_ruby, bundle_ruby)
+          return {
+            ["gem env"] = { { stream = "stdout", data = { "  - RUBY VERSION: " .. gem_ruby .. " (2026-11-19)", "" } } },
+            ["bundle env"] = {
+              { stream = "stdout", data = { "Ruby         " .. bundle_ruby .. "p208 (2026-11-19)", "" } },
+            },
+          }
+        end
+
+        it("won't gem install bundler with a gem that runs another Ruby", function()
+          vim.fn.writefile({ "ruby-3.4.13@project" }, project_dir .. "/.ruby-version")
+          local available = mock({}, nil, env_output("3.3.14", "3.3.14"))
+          available.bundle = nil
+          local result = install("fake-lsp")
+
+          assert.is_false(result.ok)
+          assert.same({ "gem env" }, jobs)
+          assert.equals(
+            1,
+            notified(vim.log.levels.ERROR, "wrong Ruby.*runs Ruby 3%.3%.14, but .*%.ruby%-version asks for 3%.4%.13")
+          )
+          -- A Ruby setup problem, not a broken bundle: retried on the next file open
+          assert.is_nil(cache.load()[vim.fn.getcwd():gsub("/$", "")])
+        end)
+
+        it("won't bundle install with a bundle that runs another Ruby, but still starts a gem on PATH", function()
+          vim.fn.writefile({ "ruby 3.4.13", "nodejs 22" }, project_dir .. "/.tool-versions")
+          local available = mock({ ["bundle check"] = 1 }, nil, env_output("3.4.13", "3.3.14"))
+          available["fake-lsp"] = true
+          local result = install("fake-lsp")
+
+          assert.is_true(result.ok)
+          assert.equals(0, count("bundle install"))
+          assert.equals(1, notified(vim.log.levels.ERROR, "`bundle` %(.*%) runs Ruby 3%.3%.14"))
+        end)
+
+        it("installs when the Ruby matches the version the project names", function()
+          vim.fn.writefile({ "3.4" }, project_dir .. "/.ruby-version")
+          local available = mock(
+            { ["gem install bundler"] = 0, ["bundle check"] = 1, ["bundle install"] = 0 },
+            { ["gem install bundler"] = { "bundle" }, ["bundle install"] = { "fake-lsp" } },
+            env_output("3.4.13", "3.4.13")
+          )
+          available.bundle = nil
+
+          assert.is_true(install("fake-lsp").ok)
+          assert.same({ "gem env", "gem install bundler", "bundle check", "bundle env", "bundle install" }, jobs)
+        end)
+      end)
+
       describe("with a gem installed outside PATH", function()
         local ruby_cmd =
           "ruby -e puts Gem.bindir, Gem.bindir(Gem.user_dir) if Gem::Specification.find_all_by_name(ARGV[0]).any? fake-lsp"

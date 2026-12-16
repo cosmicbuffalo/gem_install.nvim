@@ -81,6 +81,7 @@ require("gem_install").setup({
 
 - The project's bundle is used when a `Gemfile` is found in the current directory or a parent directory, even when the gem is already on `PATH`, because gems like `ruby-lsp` and `rubocop` load the project's bundle. If `bundle` isn't available, bundler is installed first with `gem install bundler`. Without a `Gemfile`, a gem already on `PATH` is used as is, and anything else is installed with `gem install`.
 - A gem already on `PATH` is always reported as available, even when the project's `bundle install` fails; the failure is still reported.
+- Before installing, the Ruby that `bundle` or `gem` runs is checked against the version in the project's `.ruby-version` or `.tool-versions` (when one names a version). If they differ, nothing is installed and a notification explains why, so gems built for one Ruby don't end up in another Ruby's gem directory.
 - Once a project fails `bundle install`, it won't retry automatically until the failure is `cache_ttl_days` old (7 by default). A notification says so the first time it's skipped in a session. Use `:GemInstallCacheClear` to reset and try again.
 - Gems that ask for the same project at once (e.g. `ruby-lsp` and `rubocop`) share a single `bundle install`.
 - If the bundle is installed but doesn't include the gem, it is installed with `gem install` instead.
