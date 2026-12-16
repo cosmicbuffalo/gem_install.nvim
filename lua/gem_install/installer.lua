@@ -124,6 +124,51 @@ local function gem_install(gem_name, cwd, handle, done)
   end)
 end
 
+local function add_to_path(dir)
+  vim.env.PATH = vim.env.PATH .. ":" .. dir
+  debug_log("Added " .. dir .. " to PATH")
+  notify(
+    string.format(
+      "Added %s to PATH for this Neovim session, because gems installed there weren't on it. Add it to your shell's PATH to run them in a terminal too.",
+      dir
+    ),
+    vim.log.levels.INFO
+  )
+end
+
+--- Finds `gem_name`'s executable when it isn't on PATH, and calls `done(found)`.
+--- Asks Ruby in `cwd` (so a version manager picks the project's Ruby) where `gem install` puts
+--- executables: `Gem.bindir`, and the user directory RubyGems installs to when `Gem.bindir` isn't
+--- writable. A directory holding the executable is added to PATH, so it starts by name.
+local function find_executable(gem_name, cwd, done)
+  if vim.fn.executable(gem_name) == 1 then
+    done(true)
+    return
+  end
+  local dirs = {}
+  start_job({ "ruby", "-e", "puts Gem.bindir, Gem.bindir(Gem.user_dir)" }, {
+    cwd = cwd,
+    stdout_buffered = true,
+    on_stdout = function(_, data)
+      dirs = data
+    end,
+    on_exit = function()
+      for _, dir in ipairs(dirs) do
+        if vim.fn.executable(dir .. "/" .. gem_name) == 1 then
+          debug_log(string.format("%s found in %s, outside PATH", gem_name, dir))
+          add_to_path(dir)
+          done(true)
+          return
+        end
+      end
+      done(false)
+    end,
+  }, function(err)
+    debug_log(err)
+    done(false)
+  end)
+end
+
 --- Runs `bundle check`, then `bundle install` if needed, once per project directory at a time.
 --- Calls `done(ok, reason, output, run)` for every caller once the shared run finishes. `run.gems`
 --- lists the gems that waited on it, and `run.notified` lets them report a failure only once.
@@ -362,13 +407,31 @@ function M.install(gem_name, callback)
   end
 
   local function install_with_gem(with_bundle)
-    gem_install(gem_name, cwd, handle, function(ok, output)
-      if ok then
-        debug_log(string.format("gem install %s succeeded:\n%s", gem_name, table.concat(output, "\n")))
-        succeed("gem", with_bundle)
-      else
-        fail("gem_install_failed", output)
+    -- An earlier `gem install` may have put the executable outside PATH; use it rather than reinstall
+    find_executable(gem_name, cwd, function(already_installed)
+      if already_installed then
+        succeed("path", with_bundle)
+        return
       end
+      gem_install(gem_name, cwd, handle, function(ok, output)
+        if not ok then
+          fail("gem_install_failed", output)
+          return
+        end
+        debug_log(string.format("gem install %s succeeded:\n%s", gem_name, table.concat(output, "\n")))
+        -- A successful install can still leave the executable off PATH (e.g. RubyGems' user install)
+        find_executable(gem_name, cwd, function(found)
+          if found then
+            succeed("gem", with_bundle)
+          else
+            table.insert(
+              output,
+              gem_name .. " installed, but its executable isn't on PATH or where Ruby puts gem executables"
+            )
+            fail("gem_install_failed", output)
+          end
+        end)
+      end)
     end)
   end
 

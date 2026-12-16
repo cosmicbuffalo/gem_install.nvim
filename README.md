@@ -7,6 +7,7 @@ Install Ruby gems from Neovim! Handles `bundle install` and `gem install` with p
 - Runs `bundle check` before attempting installs
 - Runs `bundle install` if needed (with configurable timeout)
 - Installs gems via `gem install` if not already present
+- Finds executables that `gem install` put outside `PATH` (e.g. RubyGems' user install) and adds their directory to Neovim's `PATH`
 - Caches failures per-project to avoid repeated attempts
 - Shows progress via [fidget.nvim](https://github.com/j-hui/fidget.nvim)
 - Logs all output for debugging
@@ -82,3 +83,5 @@ require("gem_install").setup({
 - Once a project fails `bundle install`, it won't retry automatically until the failure is `cache_ttl_days` old (7 by default). A notification says so the first time it's skipped in a session. Use `:GemInstallCacheClear` to reset and try again.
 - Gems that ask for the same project at once (e.g. `ruby-lsp` and `rubocop`) share a single `bundle install`.
 - If the bundle is installed but doesn't include the gem, it is installed with `gem install` instead.
+- When a gem's executable isn't on `PATH`, Ruby (run in the project directory, so a version manager picks the project's Ruby) is asked where `gem install` puts executables: `Gem.bindir`, and the user directory RubyGems falls back to when that isn't writable. If the executable is there, that directory is added to `PATH` for the Neovim session and a notification says so. Add it to your shell's `PATH` to run the gem in a terminal too.
+- If `gem install` succeeds but the executable still can't be found, it's reported and cached as a `gem install` failure for that gem, instead of succeeding.

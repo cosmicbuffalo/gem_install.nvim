@@ -202,6 +202,7 @@ describe("installer module", function()
       local jobs
       local job_opts
       local notifications
+      local original_path
 
       -- Mocks `bundle` and job results. `results` maps a command prefix to its exit code, or
       -- "hang" for a job that only ends when stopped. `provides` maps a command prefix to the
@@ -278,6 +279,7 @@ describe("installer module", function()
         original_executable = vim.fn.executable
         original_jobstart = vim.fn.jobstart
         original_jobstop = vim.fn.jobstop
+        original_path = vim.env.PATH
         project_dir = test_dir .. "/bundled"
         vim.fn.mkdir(project_dir, "p")
         _G.test_helpers.create_gemfile(project_dir)
@@ -293,6 +295,7 @@ describe("installer module", function()
         vim.fn.executable = original_executable
         vim.fn.jobstart = original_jobstart
         vim.fn.jobstop = original_jobstop
+        vim.env.PATH = original_path
         notifications.restore()
       end)
 
@@ -679,6 +682,93 @@ describe("installer module", function()
           return source ~= nil
         end))
         assert.equals("bundle", source)
+      end)
+
+      describe("with a gem installed outside PATH", function()
+        local ruby_cmd = "ruby -e puts Gem.bindir, Gem.bindir(Gem.user_dir)"
+        local system_bin, user_bin
+
+        -- Ruby reports `system_bin` (no gems) and `user_bin` as where gem install puts executables
+        local function gem_dirs()
+          return { [ruby_cmd] = { { stream = "stdout", data = { system_bin, user_bin, "" } } } }
+        end
+
+        local function path_has(dir)
+          return vim.tbl_contains(vim.split(vim.env.PATH, ":", { plain = true }), dir)
+        end
+
+        before_each(function()
+          system_bin = test_dir .. "/system/bin"
+          user_bin = test_dir .. "/user/bin"
+          vim.fn.mkdir(system_bin, "p")
+          vim.fn.mkdir(user_bin, "p")
+        end)
+
+        it("adds the directory to PATH when gem install puts the executable there", function()
+          mock({ ["bundle check"] = 0, ["bundle info --path fake-lsp"] = 1, ["gem install"] = 0 }, nil, gem_dirs())
+          local mocked_jobstart = vim.fn.jobstart
+          vim.fn.jobstart = function(cmd, opts)
+            if type(cmd) == "table" and cmd[1] == "gem" then
+              _G.test_helpers.create_mock_executable(user_bin, "fake-lsp")
+            end
+            return mocked_jobstart(cmd, opts)
+          end
+          local result, source
+          installer.install("fake-lsp", function(ok, _, _, src)
+            result, source = ok, src
+          end)
+
+          assert.is_true(_G.test_helpers.wait_for(function()
+            return result ~= nil
+          end))
+          assert.is_true(result)
+          assert.equals("gem", source)
+          assert.is_true(path_has(user_bin))
+          assert.is_false(path_has(system_bin))
+          assert.equals(1, count("gem install fake-lsp"))
+          -- Once before installing, once after
+          assert.equals(2, count(ruby_cmd))
+          assert.equals(1, notified(vim.log.levels.INFO, "Added .*/user/bin to PATH"))
+        end)
+
+        it("uses an executable an earlier gem install left outside PATH instead of reinstalling", function()
+          _G.test_helpers.create_mock_executable(user_bin, "fake-lsp")
+          mock({ ["bundle check"] = 0, ["bundle info --path fake-lsp"] = 1, ["gem install"] = 0 }, nil, gem_dirs())
+          local result, source
+          installer.install("fake-lsp", function(ok, _, _, src)
+            result, source = ok, src
+          end)
+
+          assert.is_true(_G.test_helpers.wait_for(function()
+            return result ~= nil
+          end))
+          assert.is_true(result)
+          assert.equals("path", source)
+          assert.is_true(path_has(user_bin))
+          assert.equals(0, count("gem install"))
+        end)
+
+        it("fails when gem install succeeds but the executable can't be found", function()
+          local abs = vim.fn.getcwd():gsub("/$", "")
+          mock({ ["bundle check"] = 0, ["bundle info --path fake-lsp"] = 1, ["gem install"] = 0 }, nil, gem_dirs())
+          local result, err
+          installer.install("fake-lsp", function(ok, _, e)
+            result, err = ok, e
+          end)
+
+          assert.is_true(_G.test_helpers.wait_for(function()
+            return result ~= nil
+          end))
+          assert.is_false(result)
+          assert.is_truthy(err:match("installed, but its executable isn't on PATH"))
+          assert.is_false(path_has(user_bin))
+          -- Cached for this gem only, so the next open doesn't reinstall it
+          local data = cache.load()
+          assert.is_true(data[abs .. "::fake-lsp"].failed)
+          assert.is_falsy(data[abs] and data[abs].failed)
+          installer.install("fake-lsp", function() end)
+          assert.equals(1, count("gem install"))
+        end)
       end)
     end)
 
