@@ -396,6 +396,11 @@ function M.install(gem_name, callback)
   end
 
   local function fail(reason, output, run)
+    if vim.v.exiting ~= vim.NIL then
+      -- Neovim stopped the install as it quit: that isn't a broken bundle, so don't cache it
+      debug_log(string.format("Install for %s stopped because Neovim is quitting", gem_name))
+      return
+    end
     handle:cancel(failure_text[reason])
     local key = reason == "gem_install_failed" and gem_key(cwd, gem_name) or cwd
     -- A process that couldn't start is a local, usually passing problem, not a broken bundle,

@@ -14,6 +14,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - If `bundle install` fails, the gem on `PATH` is still reported as available, as before, and the failure is reported once
 - A project with a `Gemfile` but no `bundle` (e.g. a new Ruby or gemset) gets bundler installed with `gem install bundler`, then its bundle installed. Before, only the gem itself was installed, without the project's bundle. If bundler can't be installed, the gem is installed by itself as before
 - Gems sharing a bundle install (e.g. `ruby-lsp` and `rubocop`) show one progress display, under the gem that asked first, instead of one identical display each. A gem's display only appears once it has progress to report, so nothing shows when the bundle is already installed
+- An install Neovim stops as it quits (e.g. a `bundle install` still running) is no longer cached as a failure, which blocked installs in that project on the next start
 
 ## [1.0.2] - 2026-12-16
 

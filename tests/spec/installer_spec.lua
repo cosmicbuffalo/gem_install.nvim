@@ -366,6 +366,40 @@ describe("installer module", function()
         assert.equals(1, notified(vim.log.levels.ERROR, "bundle install failed.*GemInstallCacheClear"))
       end)
 
+      it("doesn't cache an install Neovim stopped as it quit", function()
+        -- v:exiting can't be set from a test, so a child Neovim quits during a real bundle install
+        local cache_file = test_dir .. "/quit_cache.json"
+        local script = test_dir .. "/quit.lua"
+        vim.fn.writefile({
+          "package.loaded['fidget.progress'] = { handle = { create = function() return {} end } }",
+          "local config = require('gem_install').config",
+          "config.cache_file = " .. vim.inspect(cache_file),
+          "config.log_file = " .. vim.inspect(test_dir .. "/quit_log.txt"),
+          "config.notify = false",
+          "local executable, jobstart = vim.fn.executable, vim.fn.jobstart",
+          "vim.fn.executable = function(name) return name == 'bundle' and 1 or executable(name) end",
+          "vim.fn.jobstart = function(cmd, opts)",
+          "  if cmd == 'bundle check' then cmd = 'false' end",
+          "  if cmd == 'bundle install' then",
+          "    cmd = 'sleep 30'",
+          "    vim.schedule(function() vim.cmd('qa!') end)",
+          "  end",
+          "  return jobstart(cmd, opts)",
+          "end",
+          "require('gem_install.installer').install('fake-lsp', function() end)",
+        }, script)
+        local nvim = vim.v.progpath
+        local result = vim
+          .system({ nvim, "--headless", "--clean", "--cmd", "set rtp^=" .. original_cwd, "-l", script }, {
+            cwd = project_dir,
+          })
+          :wait(10000)
+
+        assert.equals(0, result.code)
+        assert.is_truthy(vim.fn.readfile(test_dir .. "/quit_log.txt")[1]:match("stopped because Neovim is quitting"))
+        assert.equals(0, vim.fn.filereadable(cache_file))
+      end)
+
       it("reports a shared bundle failure once, naming every gem", function()
         mock({ ["bundle check"] = 1, ["bundle install"] = 1 })
         local done = 0
