@@ -84,4 +84,4 @@ require("gem_install").setup({
 - Gems that ask for the same project at once (e.g. `ruby-lsp` and `rubocop`) share a single `bundle install`.
 - If the bundle is installed but doesn't include the gem, it is installed with `gem install` instead.
 - When a gem's executable isn't on `PATH`, Ruby (run in the project directory, so a version manager picks the project's Ruby) is asked where `gem install` puts executables: `Gem.bindir`, and the user directory RubyGems falls back to when that isn't writable. If the executable is there, that directory is added to `PATH` for the Neovim session and a notification says so. Add it to your shell's `PATH` to run the gem in a terminal too.
-- If `gem install` succeeds but the executable still can't be found, the install fails for that gem (and is cached like other failures) instead of reporting success for a server that can't start.
+- If `gem install` succeeds but the executable still can't be found, it's reported and cached as a `gem install` failure for that gem, instead of succeeding.

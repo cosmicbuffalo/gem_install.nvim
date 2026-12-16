@@ -124,17 +124,8 @@ local function gem_install(gem_name, cwd, handle, done)
   end)
 end
 
--- Directories added to PATH this session, so each is announced once.
-local added_to_path = {}
-
 local function add_to_path(dir)
-  local sep = vim.fn.has("win32") == 1 and ";" or ":"
-  local path = vim.env.PATH or ""
-  if added_to_path[dir] or vim.tbl_contains(vim.split(path, sep, { plain = true }), dir) then
-    return
-  end
-  added_to_path[dir] = true
-  vim.env.PATH = path == "" and dir or (path .. sep .. dir)
+  vim.env.PATH = vim.env.PATH .. ":" .. dir
   debug_log("Added " .. dir .. " to PATH")
   notify(
     string.format(
@@ -159,21 +150,15 @@ local function find_executable(gem_name, cwd, done)
     cwd = cwd,
     stdout_buffered = true,
     on_stdout = function(_, data)
-      for _, line in ipairs(data or {}) do
-        if line ~= "" then
-          table.insert(dirs, line)
-        end
-      end
+      dirs = data
     end,
-    on_exit = function(_, exit_code)
-      if exit_code == 0 then
-        for _, dir in ipairs(dirs) do
-          if vim.fn.executable(dir .. "/" .. gem_name) == 1 then
-            debug_log(string.format("%s found in %s, outside PATH", gem_name, dir))
-            add_to_path(dir)
-            done(true)
-            return
-          end
+    on_exit = function()
+      for _, dir in ipairs(dirs) do
+        if vim.fn.executable(dir .. "/" .. gem_name) == 1 then
+          debug_log(string.format("%s found in %s, outside PATH", gem_name, dir))
+          add_to_path(dir)
+          done(true)
+          return
         end
       end
       done(false)
@@ -287,22 +272,8 @@ local failure_text = {
   timeout = "bundle install timed out",
   bundle_install_failed = "bundle install failed",
   gem_install_failed = "gem install failed",
-  not_found_after_install = "gem install finished but its executable wasn't found",
   spawn_failed = "couldn't start bundler",
 }
-
---- Failures that belong to one gem, cached under `gem_key` rather than the project.
-local gem_failures = { gem_install_failed = true, not_found_after_install = true }
-
---- What to do about a failure, as a phrase that follows "Fix it (" or starts a sentence.
-local function fix_hint(reason, gem_name)
-  if reason == "not_found_after_install" then
-    return string.format("find it with `gem contents %s` and add its directory to PATH", gem_name)
-  elseif gem_failures[reason] then
-    return string.format("try `gem install %s` in a terminal to see why", gem_name)
-  end
-  return "try `bundle install` in a terminal to see why"
-end
 
 function M.install(gem_name, callback)
   local function invoke_callback(installed, err, source)
@@ -351,10 +322,10 @@ function M.install(gem_name, callback)
         if not skip_notified[key] then
           skip_notified[key] = true
           local what = key == cwd and "Ruby language server gems" or gem_name
-          local fix = fix_hint(key == cwd and "bundle_install_failed" or cached_entry.reason, gem_name)
+          local fix = key == cwd and "bundle install" or ("gem install " .. gem_name)
           notify(
             string.format(
-              "Not installing %s in %s: %s there %s, so %s won't start. Fix it (%s), then run :GemInstallCacheClear and reopen the file. Details: :GemInstallLog",
+              "Not installing %s in %s: %s there %s, so %s won't start. Fix it (try `%s` in a terminal), then run :GemInstallCacheClear and reopen the file. Details: :GemInstallLog",
               what,
               cwd,
               failure_text[cached_entry.reason] or "installation failed",
@@ -398,7 +369,7 @@ function M.install(gem_name, callback)
   local function fail(reason, output, run)
     handle.message = failure_text[reason]
     handle:cancel()
-    local key = gem_failures[reason] and gem_key(cwd, gem_name) or cwd
+    local key = reason == "gem_install_failed" and gem_key(cwd, gem_name) or cwd
     -- A process that couldn't start is a local, usually passing problem, not a broken bundle,
     -- so it isn't cached; the next file open retries.
     if reason ~= "spawn_failed" then
@@ -420,11 +391,12 @@ function M.install(gem_name, callback)
       run.notified = true
       message = string.format("%s in %s, so %s won't start.", failure_text[reason], cwd, join_names(run.gems))
     end
-    local hint = fix_hint(reason, gem_name):gsub("^%l", string.upper)
+    local hint = reason == "gem_install_failed" and ("Try `gem install " .. gem_name .. "` in a terminal")
+      or "Try `bundle install` in a terminal"
     local last_lines = #output > 0 and ("\n\n" .. tail(output, 5)) or ""
     notify(
       string.format(
-        "%s %s, then run :GemInstallCacheClear and reopen the file. Full output: :GemInstallLog%s",
+        "%s %s to see why, then run :GemInstallCacheClear and reopen the file. Full output: :GemInstallLog%s",
         message,
         hint,
         last_lines
@@ -435,69 +407,69 @@ function M.install(gem_name, callback)
   end
 
   local function install_with_gem(with_bundle)
-    gem_install(gem_name, cwd, handle, function(ok, output)
-      if not ok then
-        fail("gem_install_failed", output)
+    -- An earlier `gem install` may have put the executable outside PATH; use it rather than reinstall
+    find_executable(gem_name, cwd, function(already_installed)
+      if already_installed then
+        succeed("path", with_bundle)
         return
       end
-      debug_log(string.format("gem install %s succeeded:\n%s", gem_name, table.concat(output, "\n")))
-      -- A successful install can still leave the executable off PATH (e.g. RubyGems' user install)
-      find_executable(gem_name, cwd, function(found)
-        if found then
-          succeed("gem", with_bundle)
-        else
-          fail("not_found_after_install", output)
+      gem_install(gem_name, cwd, handle, function(ok, output)
+        if not ok then
+          fail("gem_install_failed", output)
+          return
         end
+        debug_log(string.format("gem install %s succeeded:\n%s", gem_name, table.concat(output, "\n")))
+        -- A successful install can still leave the executable off PATH (e.g. RubyGems' user install)
+        find_executable(gem_name, cwd, function(found)
+          if found then
+            succeed("gem", with_bundle)
+          else
+            table.insert(
+              output,
+              gem_name .. " installed, but its executable isn't on PATH or where Ruby puts gem executables"
+            )
+            fail("gem_install_failed", output)
+          end
+        end)
       end)
     end)
   end
 
-  local function install_missing()
-    -- Step 2: If bundle is available, make sure the project's bundle is installed
-    if vim.fn.executable("bundle") == 1 and gemfile ~= "" then
-      ensure_bundle(cwd, gem_name, handle, function(ok, reason, output, run)
-        if not ok then
-          fail(reason, output, run)
-        elseif vim.fn.executable(gem_name) == 1 then
-          succeed("path", true)
-        else
-          -- Bundler can install executables outside PATH (e.g. under vendor/bundle).
-          -- Check the project's bundle before attempting a separate global installation.
-          local function not_bundled()
-            debug_log(string.format("%s not provided by the bundle in %s, falling back to gem install", gem_name, cwd))
-            install_with_gem(true)
-          end
-          start_job({ "bundle", "info", "--path", gem_name }, {
-            cwd = cwd,
-            on_exit = function(_, exit_code)
-              if exit_code == 0 then
-                debug_log(string.format("%s provided by the bundle in %s", gem_name, cwd))
-                succeed("bundle", true)
-              else
-                not_bundled()
-              end
-            end,
-          }, function(err)
-            debug_log(err)
-            not_bundled()
-          end)
+  -- Step 2: If bundle is available, make sure the project's bundle is installed
+  if vim.fn.executable("bundle") == 1 and gemfile ~= "" then
+    ensure_bundle(cwd, gem_name, handle, function(ok, reason, output, run)
+      if not ok then
+        fail(reason, output, run)
+      elseif vim.fn.executable(gem_name) == 1 then
+        succeed("path", true)
+      else
+        -- Bundler can install executables outside PATH (e.g. under vendor/bundle).
+        -- Check the project's bundle before attempting a separate global installation.
+        local function not_bundled()
+          debug_log(string.format("%s not provided by the bundle in %s, falling back to gem install", gem_name, cwd))
+          install_with_gem(true)
         end
-      end)
-    else
-      -- Step 3: No bundle available, fall back to gem install
-      debug_log("bundle not available, falling back to gem install")
-      install_with_gem()
-    end
+        start_job({ "bundle", "info", "--path", gem_name }, {
+          cwd = cwd,
+          on_exit = function(_, exit_code)
+            if exit_code == 0 then
+              debug_log(string.format("%s provided by the bundle in %s", gem_name, cwd))
+              succeed("bundle", true)
+            else
+              not_bundled()
+            end
+          end,
+        }, function(err)
+          debug_log(err)
+          not_bundled()
+        end)
+      end
+    end)
+  else
+    -- Step 3: No bundle available, fall back to gem install
+    debug_log("bundle not available, falling back to gem install")
+    install_with_gem()
   end
-
-  -- An earlier `gem install` may have put the executable outside PATH; use it rather than reinstall
-  find_executable(gem_name, cwd, function(found)
-    if found then
-      succeed("path")
-    else
-      install_missing()
-    end
-  end)
 end
 
 return M

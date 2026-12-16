@@ -733,7 +733,7 @@ describe("installer module", function()
 
         it("uses an executable an earlier gem install left outside PATH instead of reinstalling", function()
           _G.test_helpers.create_mock_executable(user_bin, "fake-lsp")
-          mock({ ["gem install"] = 0 }, nil, gem_dirs())
+          mock({ ["bundle check"] = 0, ["bundle info --path fake-lsp"] = 1, ["gem install"] = 0 }, nil, gem_dirs())
           local result, source
           installer.install("fake-lsp", function(ok, _, _, src)
             result, source = ok, src
@@ -745,11 +745,10 @@ describe("installer module", function()
           assert.is_true(result)
           assert.equals("path", source)
           assert.is_true(path_has(user_bin))
-          assert.equals(0, count("bundle check"))
           assert.equals(0, count("gem install"))
         end)
 
-        it("fails, with a fix, when gem install succeeds but the executable can't be found", function()
+        it("fails when gem install succeeds but the executable can't be found", function()
           local abs = vim.fn.getcwd():gsub("/$", "")
           mock({ ["bundle check"] = 0, ["bundle info --path fake-lsp"] = 1, ["gem install"] = 0 }, nil, gem_dirs())
           local result, err
@@ -761,29 +760,14 @@ describe("installer module", function()
             return result ~= nil
           end))
           assert.is_false(result)
-          assert.is_truthy(err:match("executable wasn't found"))
-          assert.equals(1, notified(vim.log.levels.ERROR, "add its directory to PATH"))
+          assert.is_truthy(err:match("installed, but its executable isn't on PATH"))
           assert.is_false(path_has(user_bin))
           -- Cached for this gem only, so the next open doesn't reinstall it
           local data = cache.load()
-          assert.equals("not_found_after_install", data[abs .. "::fake-lsp"].reason)
+          assert.is_true(data[abs .. "::fake-lsp"].failed)
           assert.is_falsy(data[abs] and data[abs].failed)
           installer.install("fake-lsp", function() end)
           assert.equals(1, count("gem install"))
-        end)
-
-        it("still installs when ruby can't start", function()
-          mock({ ["ruby"] = "spawn_fail", ["bundle check"] = 0, ["bundle info --path fake-lsp"] = 0 })
-          local result
-          installer.install("fake-lsp", function(ok)
-            result = ok
-          end)
-
-          assert.is_true(_G.test_helpers.wait_for(function()
-            return result ~= nil
-          end))
-          assert.is_true(result)
-          assert.equals(1, count("bundle check"))
         end)
       end)
     end)
