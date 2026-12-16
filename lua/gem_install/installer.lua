@@ -175,30 +175,16 @@ end
 --- Runs `bundle check`, then `bundle install` if needed, once per project directory at a time.
 --- Calls `done(ok, reason, output, run)` for every caller once the shared run finishes. `run.gems`
 --- lists the gems that waited on it, and `run.notified` lets them report a failure only once.
---- `run.handles` holds every waiter's progress handle so they all show the same status.
+--- Progress shows on the first caller's `handle` only, so gems sharing a run show one display.
 local function ensure_bundle(cwd, gem_name, handle, done)
   local existing = bundle_runs[cwd]
   if existing then
     table.insert(existing.callbacks, done)
     table.insert(existing.gems, gem_name)
-    table.insert(existing.handles, handle)
-    handle.message = existing.status or "waiting for bundle..."
     return
   end
-  local run = { callbacks = { done }, gems = { gem_name }, handles = { handle }, notified = false }
+  local run = { callbacks = { done }, gems = { gem_name }, notified = false }
   bundle_runs[cwd] = run
-
-  -- Mirrors progress onto every handle waiting on this run, not just the first caller's
-  local shared_handle = setmetatable({}, {
-    __newindex = function(_, key, value)
-      if key == "message" then
-        run.status = value
-      end
-      for _, h in ipairs(run.handles) do
-        h[key] = value
-      end
-    end,
-  })
 
   local function finish(ok, reason, output)
     bundle_runs[cwd] = nil
@@ -235,9 +221,9 @@ local function ensure_bundle(cwd, gem_name, handle, done)
           ),
           vim.log.levels.INFO
         )
-        shared_handle.message = "bundle install..."
+        handle.message = "bundle install..."
         local output = {}
-        local collect, flush = output_collector(output, shared_handle)
+        local collect, flush = output_collector(output, handle)
         local timeout_ms = get_config().bundle_install_timeout
         local timed_out = false
 
@@ -277,7 +263,7 @@ local function ensure_bundle(cwd, gem_name, handle, done)
     return
   end
   -- A Gemfile but no bundler (e.g. a new Ruby or gemset): install it so the bundle can be installed
-  gem_install("bundler", cwd, shared_handle, function(ok, output)
+  gem_install("bundler", cwd, handle, function(ok, output)
     if ok and vim.fn.executable("bundle") == 1 then
       debug_log("Installed bundler in " .. cwd)
       check_and_install()
@@ -373,11 +359,27 @@ function M.install(gem_name, callback)
     end
   end
 
-  local progress = require("fidget.progress")
-  local handle = progress.handle.create({
-    title = gem_name,
-    message = "checking...",
-    lsp_client = { name = gem_name },
+  -- The progress display appears on the first message, so a gem that only waits on another gem's
+  -- bundle run (or finds the bundle installed) doesn't show one
+  local progress
+  local handle = setmetatable({
+    finish = function()
+      if progress then
+        progress:finish()
+      end
+    end,
+    cancel = function(_, message)
+      if progress then
+        progress.message = message
+        progress:cancel()
+      end
+    end,
+  }, {
+    __newindex = function(_, key, value)
+      progress = progress
+        or require("fidget.progress").handle.create({ title = gem_name, lsp_client = { name = gem_name } })
+      progress[key] = value
+    end,
   })
 
   --- `source` is where the gem came from: "path", "bundle" (in the bundle, maybe outside PATH) or "gem".
@@ -394,8 +396,7 @@ function M.install(gem_name, callback)
   end
 
   local function fail(reason, output, run)
-    handle.message = failure_text[reason]
-    handle:cancel()
+    handle:cancel(failure_text[reason])
     local key = reason == "gem_install_failed" and gem_key(cwd, gem_name) or cwd
     -- A process that couldn't start is a local, usually passing problem, not a broken bundle,
     -- so it isn't cached; the next file open retries.

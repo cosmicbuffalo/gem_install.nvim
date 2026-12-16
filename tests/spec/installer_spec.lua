@@ -327,6 +327,31 @@ describe("installer module", function()
         assert.equals(1, notified(vim.log.levels.INFO, "Running bundle install"))
       end)
 
+      it("shows a shared bundle install's progress once, under the gem that started it", function()
+        local progress = package.loaded["fidget.progress"]
+        local original_create = progress.handle.create
+        local displays = {}
+        progress.handle.create = function(opts)
+          table.insert(displays, opts.title)
+          return original_create(opts)
+        end
+        mock({ ["bundle check"] = 1, ["bundle install"] = 0 }, { ["bundle install"] = { "fake-lsp", "fake-cop" } })
+        local done = 0
+        installer.install("fake-lsp", function()
+          done = done + 1
+        end)
+        installer.install("fake-cop", function()
+          done = done + 1
+        end)
+
+        local finished = _G.test_helpers.wait_for(function()
+          return done == 2
+        end)
+        progress.handle.create = original_create
+        assert.is_true(finished)
+        assert.same({ "fake-lsp" }, displays)
+      end)
+
       it("notifies with a fix when bundle install fails, and caches the failure", function()
         mock({ ["bundle check"] = 1, ["bundle install"] = 1 })
         local result
