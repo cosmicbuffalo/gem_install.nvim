@@ -206,15 +206,13 @@ describe("installer module", function()
 
       -- Mocks `bundle` and job results. `results` maps a command prefix to its exit code, or
       -- "hang" for a job that only ends when stopped. `provides` maps a command prefix to the
-      -- executables that exist after that command succeeds.
+      -- executables that exist after that command succeeds. Returns the set of available
+      -- executables (`bundle` and `fake-*`) for tests to change.
       local function mock(results, provides, chunks)
-        local available = {}
+        local available = { bundle = true }
         local hanging = {}
         vim.fn.executable = function(name)
-          if name == "bundle" then
-            return 1
-          end
-          if name:match("^fake%-") then
+          if name == "bundle" or name:match("^fake%-") then
             return available[name] and 1 or 0
           end
           return original_executable(name)
@@ -267,6 +265,7 @@ describe("installer module", function()
             end)
           end
         end
+        return available
       end
 
       local function count(prefix)
@@ -328,6 +327,31 @@ describe("installer module", function()
         assert.equals(1, notified(vim.log.levels.INFO, "Running bundle install"))
       end)
 
+      it("shows a shared bundle install's progress once, under the gem that started it", function()
+        local progress = package.loaded["fidget.progress"]
+        local original_create = progress.handle.create
+        local displays = {}
+        progress.handle.create = function(opts)
+          table.insert(displays, opts.title)
+          return original_create(opts)
+        end
+        mock({ ["bundle check"] = 1, ["bundle install"] = 0 }, { ["bundle install"] = { "fake-lsp", "fake-cop" } })
+        local done = 0
+        installer.install("fake-lsp", function()
+          done = done + 1
+        end)
+        installer.install("fake-cop", function()
+          done = done + 1
+        end)
+
+        local finished = _G.test_helpers.wait_for(function()
+          return done == 2
+        end)
+        progress.handle.create = original_create
+        assert.is_true(finished)
+        assert.same({ "fake-lsp" }, displays)
+      end)
+
       it("notifies with a fix when bundle install fails, and caches the failure", function()
         mock({ ["bundle check"] = 1, ["bundle install"] = 1 })
         local result
@@ -340,6 +364,40 @@ describe("installer module", function()
         end))
         assert.is_false(result.ok)
         assert.equals(1, notified(vim.log.levels.ERROR, "bundle install failed.*GemInstallCacheClear"))
+      end)
+
+      it("doesn't cache an install Neovim stopped as it quit", function()
+        -- v:exiting can't be set from a test, so a child Neovim quits during a real bundle install
+        local cache_file = test_dir .. "/quit_cache.json"
+        local script = test_dir .. "/quit.lua"
+        vim.fn.writefile({
+          "package.loaded['fidget.progress'] = { handle = { create = function() return {} end } }",
+          "local config = require('gem_install').config",
+          "config.cache_file = " .. vim.inspect(cache_file),
+          "config.log_file = " .. vim.inspect(test_dir .. "/quit_log.txt"),
+          "config.notify = false",
+          "local executable, jobstart = vim.fn.executable, vim.fn.jobstart",
+          "vim.fn.executable = function(name) return name == 'bundle' and 1 or executable(name) end",
+          "vim.fn.jobstart = function(cmd, opts)",
+          "  if cmd == 'bundle check' then cmd = 'false' end",
+          "  if cmd == 'bundle install' then",
+          "    cmd = 'sleep 30'",
+          "    vim.schedule(function() vim.cmd('qa!') end)",
+          "  end",
+          "  return jobstart(cmd, opts)",
+          "end",
+          "require('gem_install.installer').install('fake-lsp', function() end)",
+        }, script)
+        local nvim = vim.v.progpath
+        local result = vim
+          .system({ nvim, "--headless", "--clean", "--cmd", "set rtp^=" .. original_cwd, "-l", script }, {
+            cwd = project_dir,
+          })
+          :wait(10000)
+
+        assert.equals(0, result.code)
+        assert.is_truthy(vim.fn.readfile(test_dir .. "/quit_log.txt")[1]:match("stopped because Neovim is quitting"))
+        assert.equals(0, vim.fn.filereadable(cache_file))
       end)
 
       it("reports a shared bundle failure once, naming every gem", function()
@@ -682,6 +740,144 @@ describe("installer module", function()
           return source ~= nil
         end))
         assert.equals("bundle", source)
+      end)
+
+      local function install(gem)
+        local result
+        installer.install(gem, function(ok, _, err, source)
+          result = { ok = ok, err = err, source = source }
+        end)
+        assert.is_true(_G.test_helpers.wait_for(function()
+          return result ~= nil
+        end))
+        return result
+      end
+
+      it("installs the bundle for a gem already on PATH", function()
+        local available = mock({ ["bundle check"] = 1, ["bundle install"] = 0 })
+        available["fake-lsp"] = true
+        local result = install("fake-lsp")
+
+        assert.is_true(result.ok)
+        assert.equals("path", result.source)
+        assert.equals(1, count("bundle install"))
+        assert.equals(0, count("gem install"))
+      end)
+
+      it("only checks the bundle for a gem on PATH when it's installed", function()
+        local available = mock({ ["bundle check"] = 0 })
+        available["fake-lsp"] = true
+
+        assert.is_true(install("fake-lsp").ok)
+        assert.same({ "bundle check" }, jobs)
+      end)
+
+      it("still starts a gem on PATH when bundle install fails, and reports the failure", function()
+        local available = mock({ ["bundle check"] = 1, ["bundle install"] = 1 })
+        available["fake-lsp"] = true
+        local result = install("fake-lsp")
+
+        assert.is_true(result.ok)
+        assert.equals("path", result.source)
+        assert.equals(1, notified(vim.log.levels.ERROR, "bundle install failed.*fake%-lsp may not work"))
+
+        -- The cached failure doesn't block it on the next file open either
+        assert.is_true(install("fake-lsp").ok)
+        assert.equals(1, count("bundle install"))
+      end)
+
+      it("skips the bundle for a gem on PATH outside a project", function()
+        local available = mock({})
+        available["fake-lsp"] = true
+        vim.fn.delete(project_dir .. "/Gemfile")
+
+        assert.is_true(install("fake-lsp").ok)
+        assert.equals(0, #jobs)
+      end)
+
+      it("installs bundler once when the project has a Gemfile but no bundle", function()
+        local available = mock(
+          { ["gem install bundler"] = 0, ["bundle check"] = 1, ["bundle install"] = 0 },
+          { ["gem install bundler"] = { "bundle" }, ["bundle install"] = { "fake-lsp", "fake-cop" } }
+        )
+        available.bundle = nil
+        local results = {}
+        installer.install("fake-lsp", function(ok)
+          results.lsp = ok
+        end)
+        installer.install("fake-cop", function(ok)
+          results.cop = ok
+        end)
+
+        assert.is_true(_G.test_helpers.wait_for(function()
+          return results.lsp ~= nil and results.cop ~= nil
+        end))
+        assert.is_true(results.lsp and results.cop)
+        assert.same({ "gem install bundler", "bundle check", "bundle install" }, jobs)
+      end)
+
+      it("falls back to gem install when bundler can't be installed", function()
+        local available = mock({ ["gem install bundler"] = 1, ["gem install fake-lsp"] = 0 }, {
+          ["gem install fake-lsp"] = { "fake-lsp" },
+        })
+        available.bundle = nil
+        local result = install("fake-lsp")
+
+        assert.is_true(result.ok)
+        assert.equals("gem", result.source)
+        assert.equals(0, count("bundle"))
+        assert.equals(1, count("gem install fake-lsp"))
+      end)
+
+      describe("when the project names its Ruby version", function()
+        local function env_output(gem_ruby, bundle_ruby)
+          return {
+            ["gem env"] = { { stream = "stdout", data = { "  - RUBY VERSION: " .. gem_ruby .. " (2026-11-19)", "" } } },
+            ["bundle env"] = {
+              { stream = "stdout", data = { "Ruby         " .. bundle_ruby .. "p208 (2026-11-19)", "" } },
+            },
+          }
+        end
+
+        it("won't gem install bundler with a gem that runs another Ruby", function()
+          vim.fn.writefile({ "ruby-3.4.13@project" }, project_dir .. "/.ruby-version")
+          local available = mock({}, nil, env_output("3.3.14", "3.3.14"))
+          available.bundle = nil
+          local result = install("fake-lsp")
+
+          assert.is_false(result.ok)
+          assert.same({ "gem env" }, jobs)
+          assert.equals(
+            1,
+            notified(vim.log.levels.ERROR, "wrong Ruby.*runs Ruby 3%.3%.14, but .*%.ruby%-version asks for 3%.4%.13")
+          )
+          -- A Ruby setup problem, not a broken bundle: retried on the next file open
+          assert.is_nil(cache.load()[vim.fn.getcwd():gsub("/$", "")])
+        end)
+
+        it("won't bundle install with a bundle that runs another Ruby, but still starts a gem on PATH", function()
+          vim.fn.writefile({ "ruby 3.4.13", "nodejs 22" }, project_dir .. "/.tool-versions")
+          local available = mock({ ["bundle check"] = 1 }, nil, env_output("3.4.13", "3.3.14"))
+          available["fake-lsp"] = true
+          local result = install("fake-lsp")
+
+          assert.is_true(result.ok)
+          assert.equals(0, count("bundle install"))
+          assert.equals(1, notified(vim.log.levels.ERROR, "`bundle` %(.*%) runs Ruby 3%.3%.14"))
+        end)
+
+        it("installs when the Ruby matches the version the project names", function()
+          vim.fn.writefile({ "3.4" }, project_dir .. "/.ruby-version")
+          local available = mock(
+            { ["gem install bundler"] = 0, ["bundle check"] = 1, ["bundle install"] = 0 },
+            { ["gem install bundler"] = { "bundle" }, ["bundle install"] = { "fake-lsp" } },
+            env_output("3.4.13", "3.4.13")
+          )
+          available.bundle = nil
+
+          assert.is_true(install("fake-lsp").ok)
+          assert.same({ "gem env", "gem install bundler", "bundle check", "bundle env", "bundle install" }, jobs)
+        end)
       end)
 
       describe("with a gem installed outside PATH", function()
