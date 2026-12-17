@@ -7,7 +7,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-## [1.0.3] - 2026-12-16
+## [1.0.3] - 2026-12-17
 
 ### Fixed
 - A gem already on `PATH` no longer skips the project's bundle. In a project with a `Gemfile`, `bundle check` runs (and `bundle install` if needed) first, since gems like `ruby-lsp` and `rubocop` load the project's bundle and crash without it. Outside a project, a gem on `PATH` is still used right away
